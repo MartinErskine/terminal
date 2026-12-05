@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"/home/martin/linux-terminal/terminal/port/linux/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

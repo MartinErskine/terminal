@@ -1034,7 +1034,7 @@ til::rect AdaptDispatch::_CalculateRectArea(const Page& page, const VTInt top, c
     fillRect.top += page.Top();
     fillRect.bottom += page.Top();
 
-    return til::rect{ fillRect };
+    return til::rect{ fillRect.left, fillRect.top, fillRect.right - fillRect.left, fillRect.bottom - fillRect.top };
 }
 
 // Routine Description:

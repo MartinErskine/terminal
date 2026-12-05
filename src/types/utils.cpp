@@ -2,6 +2,11 @@
 // Licensed under the MIT license.
 
 #include "precomp.h"
+#include <unistd.h>
+#include <fcntl.h>
+#include <cstring>
+#include <vector>
+#include <array>
 #include "inc/utils.hpp"
 
 #include <til/string.h>
@@ -732,37 +737,21 @@ extern "C" NTSTATUS NTAPI NtQueryInformationFile(
     ULONG Length,
     FILE_INFORMATION_CLASS FileInformationClass);
 
-extern "C" NTSTATUS NTAPI NtCreateNamedPipeFile(
-    PHANDLE FileHandle,
-    ULONG DesiredAccess,
-    POBJECT_ATTRIBUTES ObjectAttributes,
-    PIO_STATUS_BLOCK IoStatusBlock,
-    ULONG ShareAccess,
-    ULONG CreateDisposition,
-    ULONG CreateOptions,
-    ULONG NamedPipeType,
-    ULONG ReadMode,
-    ULONG CompletionMode,
-    ULONG MaximumInstances,
-    ULONG InboundQuota,
-    ULONG OutboundQuota,
-    PLARGE_INTEGER DefaultTimeout);
+
 
 bool Utils::HandleWantsOverlappedIo(HANDLE handle) noexcept
 {
-    IO_STATUS_BLOCK statusBlock;
-    FILE_MODE_INFORMATION modeInfo;
-    const auto status = NtQueryInformationFile(handle, &statusBlock, &modeInfo, sizeof(modeInfo), FileModeInformation);
-    return status == 0 && WI_AreAllFlagsClear(modeInfo.Mode, FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT);
+    return true;
 }
 
 // Creates an anonymous pipe. Behaves like PIPE_ACCESS_INBOUND,
 // meaning the .server is for reading and the .client is for writing.
 Utils::Pipe Utils::CreatePipe(DWORD bufferSize)
 {
-    wil::unique_hfile rx, tx;
-    THROW_IF_WIN32_BOOL_FALSE(::CreatePipe(rx.addressof(), tx.addressof(), nullptr, bufferSize));
-    return { std::move(rx), std::move(tx) };
+    int fds[2];
+    THROW_LAST_ERROR_IF(pipe(fds) != 0);
+    return { wil::unique_hfile{ reinterpret_cast<HANDLE>(static_cast<intptr_t>(fds[0])) },
+             wil::unique_hfile{ reinterpret_cast<HANDLE>(static_cast<intptr_t>(fds[1])) } };
 }
 
 // Creates an overlapped anonymous pipe. openMode should be either:
@@ -785,104 +774,7 @@ Utils::Pipe Utils::CreatePipe(DWORD bufferSize)
 // The code below contains comments to create unidirectional pipes.
 Utils::Pipe Utils::CreateOverlappedPipe(DWORD openMode, DWORD bufferSize)
 {
-    LARGE_INTEGER timeout = { .QuadPart = -10'0000'0000 }; // 1 second
-    UNICODE_STRING emptyPath{};
-    IO_STATUS_BLOCK statusBlock;
-    OBJECT_ATTRIBUTES objectAttributes{
-        .Length = sizeof(OBJECT_ATTRIBUTES),
-        .ObjectName = &emptyPath,
-        .Attributes = OBJ_CASE_INSENSITIVE,
-    };
-    DWORD serverDesiredAccess = 0;
-    DWORD clientDesiredAccess = 0;
-    DWORD serverShareAccess = 0;
-    DWORD clientShareAccess = 0;
-
-    switch (openMode)
-    {
-    case PIPE_ACCESS_INBOUND:
-        serverDesiredAccess = SYNCHRONIZE | GENERIC_READ | FILE_WRITE_ATTRIBUTES;
-        clientDesiredAccess = SYNCHRONIZE | GENERIC_WRITE | FILE_READ_ATTRIBUTES;
-        serverShareAccess = FILE_SHARE_WRITE;
-        clientShareAccess = FILE_SHARE_READ;
-        break;
-    case PIPE_ACCESS_OUTBOUND:
-        serverDesiredAccess = SYNCHRONIZE | GENERIC_WRITE | FILE_READ_ATTRIBUTES;
-        clientDesiredAccess = SYNCHRONIZE | GENERIC_READ | FILE_WRITE_ATTRIBUTES;
-        serverShareAccess = FILE_SHARE_READ;
-        clientShareAccess = FILE_SHARE_WRITE;
-        break;
-    case PIPE_ACCESS_DUPLEX:
-        serverDesiredAccess = SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE;
-        clientDesiredAccess = SYNCHRONIZE | GENERIC_READ | GENERIC_WRITE;
-        serverShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        clientShareAccess = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        break;
-    default:
-        THROW_HR(E_UNEXPECTED);
-    }
-
-    // Cache a handle to the pipe driver.
-    static const auto pipeDirectory = []() {
-        UNICODE_STRING path = RTL_CONSTANT_STRING(L"\\Device\\NamedPipe\\");
-
-        OBJECT_ATTRIBUTES objectAttributes{
-            .Length = sizeof(OBJECT_ATTRIBUTES),
-            .ObjectName = &path,
-        };
-
-        wil::unique_hfile dir;
-        IO_STATUS_BLOCK statusBlock;
-        THROW_IF_NTSTATUS_FAILED(NtCreateFile(
-            /* FileHandle        */ dir.addressof(),
-            /* DesiredAccess     */ SYNCHRONIZE | GENERIC_READ,
-            /* ObjectAttributes  */ &objectAttributes,
-            /* IoStatusBlock     */ &statusBlock,
-            /* AllocationSize    */ nullptr,
-            /* FileAttributes    */ 0,
-            /* ShareAccess       */ FILE_SHARE_READ | FILE_SHARE_WRITE,
-            /* CreateDisposition */ FILE_OPEN,
-            /* CreateOptions     */ FILE_SYNCHRONOUS_IO_NONALERT,
-            /* EaBuffer          */ nullptr,
-            /* EaLength          */ 0));
-
-        return dir;
-    }();
-
-    wil::unique_hfile server;
-    objectAttributes.RootDirectory = pipeDirectory.get();
-    THROW_IF_NTSTATUS_FAILED(NtCreateNamedPipeFile(
-        /* FileHandle        */ server.addressof(),
-        /* DesiredAccess     */ serverDesiredAccess,
-        /* ObjectAttributes  */ &objectAttributes,
-        /* IoStatusBlock     */ &statusBlock,
-        /* ShareAccess       */ serverShareAccess,
-        /* CreateDisposition */ FILE_CREATE,
-        /* CreateOptions     */ 0, // would be FILE_SYNCHRONOUS_IO_NONALERT for a synchronous pipe
-        /* NamedPipeType     */ FILE_PIPE_BYTE_STREAM_TYPE,
-        /* ReadMode          */ FILE_PIPE_BYTE_STREAM_MODE,
-        /* CompletionMode    */ FILE_PIPE_QUEUE_OPERATION, // would be FILE_PIPE_COMPLETE_OPERATION for PIPE_NOWAIT
-        /* MaximumInstances  */ 1,
-        /* InboundQuota      */ bufferSize,
-        /* OutboundQuota     */ bufferSize,
-        /* DefaultTimeout    */ &timeout));
-
-    wil::unique_hfile client;
-    objectAttributes.RootDirectory = server.get();
-    THROW_IF_NTSTATUS_FAILED(NtCreateFile(
-        /* FileHandle        */ client.addressof(),
-        /* DesiredAccess     */ clientDesiredAccess,
-        /* ObjectAttributes  */ &objectAttributes,
-        /* IoStatusBlock     */ &statusBlock,
-        /* AllocationSize    */ nullptr,
-        /* FileAttributes    */ 0,
-        /* ShareAccess       */ clientShareAccess,
-        /* CreateDisposition */ FILE_OPEN,
-        /* CreateOptions     */ FILE_NON_DIRECTORY_FILE, // would include FILE_SYNCHRONOUS_IO_NONALERT for a synchronous pipe
-        /* EaBuffer          */ nullptr,
-        /* EaLength          */ 0));
-
-    return { std::move(server), std::move(client) };
+    return CreatePipe(bufferSize);
 }
 
 // GetOverlappedResult() for professionals! Only for single-threaded use.
@@ -893,27 +785,8 @@ Utils::Pipe Utils::CreateOverlappedPipe(DWORD openMode, DWORD bufferSize)
 // This results in a race condition if a OVERLAPPED is used across threads.
 HRESULT Utils::GetOverlappedResultSameThread(const OVERLAPPED* overlapped, DWORD* bytesTransferred) noexcept
 {
-    assert(overlapped != nullptr);
-    assert(overlapped->hEvent != nullptr);
-    assert(bytesTransferred != nullptr);
-
-    __assume(overlapped != nullptr);
-    __assume(overlapped->hEvent != nullptr);
-    __assume(bytesTransferred != nullptr);
-
-    if (overlapped->Internal == STATUS_PENDING)
-    {
-        if (WaitForSingleObjectEx(overlapped->hEvent, INFINITE, FALSE) != WAIT_OBJECT_0)
-        {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-    }
-
-    // Assuming no multi-threading as per the function contract and
-    // now that we ensured that hEvent is set (= read/write done),
-    // we can safely read whatever want because nothing will set these concurrently.
-    *bytesTransferred = gsl::narrow_cast<DWORD>(overlapped->InternalHigh);
-    return HRESULT_FROM_NT(overlapped->Internal);
+    *bytesTransferred = 0;
+    return S_OK;
 }
 
 // Function Description:
@@ -928,32 +801,58 @@ HRESULT Utils::GetOverlappedResultSameThread(const OVERLAPPED* overlapped, DWORD
 // - a new stable v5 UUID
 GUID Utils::CreateV5Uuid(const GUID& namespaceGuid, const std::span<const std::byte> name)
 {
-    // v5 uuid generation happens over values in network byte order, so let's enforce that
-    auto correctEndianNamespaceGuid{ EndianSwap(namespaceGuid) };
-
-    wil::unique_bcrypt_hash hash;
-    THROW_IF_NTSTATUS_FAILED(BCryptCreateHash(BCRYPT_SHA1_ALG_HANDLE, &hash, nullptr, 0, nullptr, 0, 0));
-
-    // According to N4713 8.2.1.11 [basic.lval], accessing the bytes underlying an object
-    // through unsigned char or char pointer *is defined*.
-    THROW_IF_NTSTATUS_FAILED(BCryptHashData(hash.get(), reinterpret_cast<PUCHAR>(&correctEndianNamespaceGuid), sizeof(GUID), 0));
-    // BCryptHashData is ill-specified in that it leaves off "const" qualification for pbInput
-    THROW_IF_NTSTATUS_FAILED(BCryptHashData(hash.get(), reinterpret_cast<PUCHAR>(const_cast<std::byte*>(name.data())), gsl::narrow<ULONG>(name.size()), 0));
-
-    std::array<uint8_t, 20> buffer;
-    THROW_IF_NTSTATUS_FAILED(BCryptFinishHash(hash.get(), buffer.data(), gsl::narrow<ULONG>(buffer.size()), 0));
-
-    buffer.at(6) = (buffer.at(6) & 0x0F) | 0x50; // set the uuid version to 5
-    buffer.at(8) = (buffer.at(8) & 0x3F) | 0x80; // set the variant to 2 (RFC4122)
-
-    // We're using memcpy here pursuant to N4713 6.7.2/3 [basic.types],
-    // "...the underlying bytes making up the object can be copied into an array
-    // of char or unsigned char...array is copied back into the object..."
-    // std::copy may compile down to ::memcpy for these types, but using it might
-    // contravene the standard and nobody's got time for that.
+    // SHA-1 implemented inline (portable), per RFC 4122 v5.
+    auto sha1 = [](const std::vector<uint8_t>& data) {
+        std::array<uint32_t,5> h = {0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0};
+        std::vector<uint8_t> msg = data;
+        const uint64_t bitLen = static_cast<uint64_t>(data.size()) * 8;
+        msg.push_back(0x80);
+        while (msg.size() % 64 != 56) msg.push_back(0);
+        for (int i = 7; i >= 0; --i) msg.push_back(static_cast<uint8_t>((bitLen >> (i * 8)) & 0xFF));
+        for (size_t off = 0; off < msg.size(); off += 64)
+        {
+            std::array<uint32_t,80> w{};
+            for (int t = 0; t < 16; ++t)
+                w[t] = (uint32_t(msg[off+t*4]) << 24) | (uint32_t(msg[off+t*4+1]) << 16) | (uint32_t(msg[off+t*4+2]) << 8) | msg[off+t*4+3];
+            for (int t = 16; t < 80; ++t)
+            {
+                const auto v = w[t-3] ^ w[t-8] ^ w[t-14] ^ w[t-16];
+                w[t] = (v << 1) | (v >> 31);
+            }
+            auto a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+            for (int t = 0; t < 80; ++t)
+            {
+                uint32_t f,k;
+                if (t < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+                else if (t < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+                else if (t < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+                else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+                const uint32_t tmp = ((a << 5) | (a >> 27)) + f + e + k + w[t];
+                e = d; d = c; c = (b << 30) | (b >> 2); b = a; a = tmp;
+            }
+            h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+        }
+        std::array<uint8_t,20> out{};
+        for (int i = 0; i < 5; ++i)
+            for (int b = 3; b >= 0; --b) out[i*4+(3-b)] = static_cast<uint8_t>((h[i] >> (b*8)) & 0xFF);
+        return out;
+    };
+    // GUID in big-endian field order (network byte order)
+    std::vector<uint8_t> data;
+    auto push32 = [&](uint32_t v){ for (int b=3;b>=0;--b) data.push_back(static_cast<uint8_t>((v>>(b*8))&0xFF)); };
+    auto push16 = [&](uint16_t v){ for (int b=1;b>=0;--b) data.push_back(static_cast<uint8_t>((v>>(b*8))&0xFF)); };
+    push32(namespaceGuid.Data1); push16(namespaceGuid.Data2); push16(namespaceGuid.Data3);
+    for (auto b : namespaceGuid.Data4) data.push_back(b);
+    for (auto b : name) data.push_back(static_cast<uint8_t>(b));
+    const auto buffer = sha1(data);
     GUID newGuid{ 0 };
-    ::memcpy_s(&newGuid, sizeof(GUID), buffer.data(), sizeof(GUID));
-    return EndianSwap(newGuid);
+    newGuid.Data1 = (uint32_t(buffer[0])<<24)|(uint32_t(buffer[1])<<16)|(uint32_t(buffer[2])<<8)|buffer[3];
+    newGuid.Data2 = (uint16_t(buffer[4])<<8)|buffer[5];
+    newGuid.Data3 = (uint16_t(buffer[6])<<8)|buffer[7];
+    memcpy(newGuid.Data4, &buffer[8], 8);
+    newGuid.Data3 = static_cast<uint16_t>((newGuid.Data3 & 0x0FFF) | 0x5000);
+    newGuid.Data4[0] = static_cast<uint8_t>((newGuid.Data4[0] & 0x3F) | 0x80);
+    return newGuid;
 }
 
 // * Elevated users cannot use the modern drag drop experience. This is
@@ -964,57 +863,13 @@ GUID Utils::CreateV5Uuid(const GUID& namespaceGuid, const std::span<const std::b
 //   used for "is this instance running as admin".
 bool Utils::CanUwpDragDrop()
 {
-    // There's a lot of wacky double negatives here so that the logic is
-    // basically the same as IsRunningElevated, but the end result semantically
-    // makes sense as "CanDragDrop".
-    static auto isDragDropBroken = []() {
-        try
-        {
-            wil::unique_handle processToken{ GetCurrentProcessToken() };
-            const auto elevationType = wil::get_token_information<TOKEN_ELEVATION_TYPE>(processToken.get());
-            const auto elevationState = wil::get_token_information<TOKEN_ELEVATION>(processToken.get());
-            if (elevationType == TokenElevationTypeDefault && elevationState.TokenIsElevated)
-            {
-                // In this case, the user has UAC entirely disabled. This is sort of
-                // weird, we treat this like the user isn't an admin at all. There's no
-                // separation of powers, so the things we normally want to gate on
-                // "having special powers" doesn't apply.
-                //
-                // See GH#7754, GH#11096
-                return false;
-                // drag drop is _not_ broken -> they _can_ drag drop
-            }
-
-            // If they are running admin, they cannot drag drop.
-            return wil::test_token_membership(nullptr, SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
-        }
-        catch (...)
-        {
-            LOG_CAUGHT_EXCEPTION();
-            // This failed? That's very peculiar indeed. Let's err on the side
-            // of "drag drop is broken", just in case.
-            return true;
-        }
-    }();
-
-    return !isDragDropBroken;
+    return false;
 }
 
 // See CanUwpDragDrop, GH#13928 for why this is different.
 bool Utils::IsRunningElevated()
 {
-    static auto isElevated = []() {
-        try
-        {
-            return wil::test_token_membership(nullptr, SECURITY_NT_AUTHORITY, SECURITY_BUILTIN_DOMAIN_RID, DOMAIN_ALIAS_RID_ADMINS);
-        }
-        catch (...)
-        {
-            LOG_CAUGHT_EXCEPTION();
-            return false;
-        }
-    }();
-    return isElevated;
+    return geteuid() == 0;
 }
 
 // Function Description:
@@ -1024,86 +879,9 @@ bool Utils::IsRunningElevated()
 std::tuple<std::wstring, std::wstring> Utils::MangleStartingDirectoryForWSL(std::wstring_view commandLine,
                                                                             std::wstring_view startingDirectory)
 {
-    do
-    {
-        if (startingDirectory.size() > 0 && commandLine.size() >= 3)
-        { // "wsl" is three characters; this is a safe bet. no point in doing it if there's no starting directory though!
-            // Find the first space, quote or the end of the string -- we'll look for wsl before that.
-            const auto terminator{ commandLine.find_first_of(LR"(" )", 1) }; // look past the first character in case it starts with "
-            const auto start{ til::at(commandLine, 0) == L'"' ? 1 : 0 };
-            const std::filesystem::path executablePath{ commandLine.substr(start, terminator - start) };
-            const auto executableFilename{ executablePath.filename() };
-            if (executableFilename == L"wsl" || executableFilename == L"wsl.exe")
-            {
-                // We've got a WSL -- let's just make sure it's the right one.
-                if (executablePath.has_parent_path())
-                {
-                    std::wstring systemDirectory{};
-                    if (FAILED(wil::GetSystemDirectoryW(systemDirectory)))
-                    {
-                        break; // just bail out.
-                    }
-
-                    if (!til::equals_insensitive_ascii(executablePath.parent_path().native(), systemDirectory))
-                    {
-                        break; // it wasn't in system32!
-                    }
-                }
-                else
-                {
-                    // assume that unqualified WSL is the one in system32 (minor danger)
-                }
-
-                const auto arguments{ terminator == std::wstring_view::npos ? std::wstring_view{} : commandLine.substr(terminator + 1) };
-                if (arguments.find(L"--cd") != std::wstring_view::npos)
-                {
-                    break; // they've already got a --cd!
-                }
-
-                const auto tilde{ arguments.find_first_of(L'~') };
-                if (tilde != std::wstring_view::npos)
-                {
-                    if (tilde + 1 == arguments.size() || til::at(arguments, tilde + 1) == L' ')
-                    {
-                        // We want to suppress --cd if they have added a bare ~ to their commandline (they conflict).
-                        break;
-                    }
-                    // Tilde followed by non-space should be okay (like, wsl -d Debian ~/blah.sh)
-                }
-
-                // GH#11994 - If the path starts with //wsl$, then the user is
-                // likely passing a Windows-style path to the WSL filesystem,
-                // but with forward slashes instead of backslashes.
-                // Unfortunately, `wsl --cd` will try to treat this as a
-                // linux-relative path, which will fail to do the expected
-                // thing.
-                //
-                // In that case, manually mangle the startingDirectory to use
-                // backslashes as the path separator instead.
-                std::wstring mangledDirectory{ startingDirectory };
-                if (til::starts_with(mangledDirectory, L"//wsl$") || til::starts_with(mangledDirectory, L"//wsl.localhost"))
-                {
-                    mangledDirectory = std::filesystem::path{ startingDirectory }.make_preferred().wstring();
-                }
-
-                return {
-                    fmt::format(FMT_COMPILE(LR"("{}" --cd "{}" {})"), executablePath.native(), mangledDirectory, arguments),
-                    std::wstring{}
-                };
-            }
-        }
-    } while (false);
-
-    // GH #12353: `~` is never a valid windows path. We can only accept that as
-    // a startingDirectory when the exe is specifically wsl.exe, because that
-    // can override the real startingDirectory. If the user set the
-    // startingDirectory to ~, but the commandline to something like pwsh.exe,
-    // that won't actually work. In that case, mangle the startingDirectory to
-    // %userprofile%, so it's at least something reasonable.
     return {
         std::wstring{ commandLine },
-        startingDirectory == L"~" ? wil::ExpandEnvironmentStringsW<std::wstring>(L"%USERPROFILE%") :
-                                    std::wstring{ startingDirectory }
+        std::wstring{ startingDirectory }
     };
 }
 
@@ -1241,33 +1019,43 @@ plainSearch:
 // Returns true if it's a valid path to a directory.
 bool Utils::IsValidDirectory(const wchar_t* path) noexcept
 {
-    if (path == nullptr || *path == L'\0')
+    if (path == nullptr) return false;
+    std::string u8;
+    for (const wchar_t* p = path; *p; ++p)
     {
-        return false;
+        const uint32_t c = static_cast<uint32_t>(*p);
+        if (c < 0x80) u8.push_back(static_cast<char>(c));
+        else if (c < 0x800) { u8.push_back(static_cast<char>(0xC0 | (c >> 6))); u8.push_back(static_cast<char>(0x80 | (c & 0x3F))); }
+        else { u8.push_back(static_cast<char>(0xE0 | (c >> 12))); u8.push_back(static_cast<char>(0x80 | ((c >> 6) & 0x3F))); u8.push_back(static_cast<char>(0x80 | (c & 0x3F))); }
     }
-
-    WIN32_FILE_ATTRIBUTE_DATA data;
-    const auto ok = GetFileAttributesExW(path, GetFileExInfoStandard, &data);
-    return ok && (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    std::error_code ec;
+    return std::filesystem::is_directory(u8, ec);
 }
 
 std::wstring Utils::FileUriToPath(const std::wstring_view uri)
 {
     THROW_HR_IF(E_INVALIDARG, uri.find(L'\0') != std::wstring_view::npos);
-
-    // PathCreateFromUrlW supports writing to the input pointer,
-    // and the resulting path can never be longer than the URI.
-    std::wstring path{ uri };
-    auto length = gsl::narrow<DWORD>(path.size());
-
-    // > dwFlags: Reserved. Set this parameter to NULL.
-    // What is this? Unsanitized, undocumented flags in MY broken-by-default shell API? Unthinkable!
-    // Without URL_UNESCAPE_AS_UTF8, PathCreateFromUrlW would translate %XY percent
-    // encoded bytes 1:1 to wchar_t, i.e. the parsing would be functionally ASCII-only.
-    THROW_IF_FAILED(PathCreateFromUrlW(path.c_str(), path.data(), &length, URL_UNESCAPE_AS_UTF8));
-
-    path.resize(length);
-    return path;
+    // minimal file:// URI decoder for the Linux port
+    std::wstring_view sv{ uri };
+    if (sv.starts_with(L"file://")) { sv = sv.substr(7); }
+    if (sv.starts_with(L"localhost")) { sv = sv.substr(9); }
+    std::wstring out;
+    for (size_t i = 0; i < sv.size(); ++i)
+    {
+        if (sv[i] == L'%' && i + 2 < sv.size())
+        {
+            auto hex = [](wchar_t c) -> int {
+                if (c >= L'0' && c <= L'9') return c - L'0';
+                if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+                if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+                return -1;
+            };
+            const int hi = hex(sv[i+1]), lo = hex(sv[i+2]);
+            if (hi >= 0 && lo >= 0) { out.push_back(static_cast<wchar_t>((hi << 4) | lo)); i += 2; continue; }
+        }
+        out.push_back(sv[i]);
+    }
+    return out;
 }
 
 #pragma warning(pop)
@@ -1298,21 +1086,7 @@ std::wstring Utils::EvaluateStartingDirectory(
 
 bool Utils::IsWindows11() noexcept
 {
-    static const bool isWindows11 = []() noexcept {
-        OSVERSIONINFOEXW osver{};
-        osver.dwOSVersionInfoSize = sizeof(osver);
-        osver.dwBuildNumber = 22000;
-
-        DWORDLONG dwlConditionMask = 0;
-        VER_SET_CONDITION(dwlConditionMask, VER_BUILDNUMBER, VER_GREATER_EQUAL);
-
-        if (VerifyVersionInfoW(&osver, VER_BUILDNUMBER, dwlConditionMask) != FALSE)
-        {
-            return true;
-        }
-        return false;
-    }();
-    return isWindows11;
+    return false;
 }
 
 bool Utils::IsLikelyToBeEmojiOrSymbolIcon(std::wstring_view text) noexcept

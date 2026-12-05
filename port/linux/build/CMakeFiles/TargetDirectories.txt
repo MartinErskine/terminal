@@ -1,0 +1,4 @@
+/home/martin/linux-terminal/terminal/port/linux/build/CMakeFiles/wtl_compat.dir
+/home/martin/linux-terminal/terminal/port/linux/build/CMakeFiles/wtl_engine.dir
+/home/martin/linux-terminal/terminal/port/linux/build/CMakeFiles/edit_cache.dir
+/home/martin/linux-terminal/terminal/port/linux/build/CMakeFiles/rebuild_cache.dir

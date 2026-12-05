@@ -1,0 +1,22 @@
+#pragma once
+#include <windows.h>
+#define TRACELOGGING_DECLARE_PROVIDER(x)
+#define TRACELOGGING_DEFINE_PROVIDER(...)
+#define TraceLoggingRegister(x) (0)
+#define TraceLoggingUnregister(x)
+#define TraceLoggingWrite(...) (0)
+#define TraceLoggingOptionMicrosoftTelemetry()
+#define TraceLoggingLevel(k) 
+#define TraceLoggingString(...) 
+#define TraceLoggingWideString(...) 
+#define TraceLoggingUInt32(...) 
+#define TraceLoggingInt32(...) 
+#define TraceLoggingBool(...) 
+#define TraceLoggingHexUInt32(...) 
+#define TraceLoggingUtf8String(...) 
+#define TraceLoggingKeyword(k) 
+#define TraceLoggingValue(...) 
+#define TraceLoggingActivity(...) 
+#define TraceLoggingOpenActivity(...) 
+#define TraceLoggingCloseActivity(...)
+#define TLD_DEFINITIONS

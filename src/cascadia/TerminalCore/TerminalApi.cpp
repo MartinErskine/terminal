@@ -5,7 +5,7 @@
 #include "Terminal.hpp"
 #include "tracing.hpp"
 
-#include "../src/inc/unicode.hpp"
+#include "../../inc/unicode.hpp"
 
 using namespace Microsoft::Terminal::Core;
 using namespace Microsoft::Console::Render;

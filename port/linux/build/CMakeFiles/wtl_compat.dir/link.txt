@@ -1,0 +1,2 @@
+/usr/bin/ar qc libwtl_compat.a CMakeFiles/wtl_compat.dir/compat/kernel32_shim.cpp.o
+/usr/bin/ranlib libwtl_compat.a
