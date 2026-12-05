@@ -30,6 +30,7 @@
 #include <memory>
 #include <array>
 #include <chrono>
+#include <algorithm>
 
 using namespace Microsoft::Terminal::Core;
 using namespace Microsoft::Console::Types;
@@ -38,6 +39,49 @@ static const char* FONT_SPEC = "JetBrains Mono:size=11";
 static const int TABBAR_H = 26;
 static const int TAB_PAD = 12;
 static const int MAX_TAB_TITLE_W = 220;
+
+// ---- settings ------------------------------------------------------------
+static std::string settingsPath()
+{
+    const char* home = getenv("HOME");
+    return std::string(home ? home : "/tmp") + "/.config/wtl/settings.json";
+}
+
+static std::string gFontSpec = FONT_SPEC;
+
+static void ensureSettingsFile()
+{
+    const auto path = settingsPath();
+    if (access(path.c_str(), R_OK) == 0)
+    {
+        // naive "font": "..." extraction
+        FILE* f = fopen(path.c_str(), "r");
+        if (f)
+        {
+            std::string data(65536, '\0');
+            const size_t n = fread(data.data(), 1, data.size() - 1, f);
+            data.resize(n);
+            fclose(f);
+            const auto k = data.find("\"font\"");
+            if (k != std::string::npos)
+            {
+                const auto q1 = data.find('"', data.find(':', k) + 1);
+                const auto q2 = data.find('"', q1 + 1);
+                if (q1 != std::string::npos && q2 != std::string::npos)
+                    gFontSpec = data.substr(q1 + 1, q2 - q1 - 1);
+            }
+        }
+        return;
+    }
+    // create default
+    std::ignore = system(("mkdir -p '" + path.substr(0, path.rfind('/')) + "'").c_str());
+    FILE* f = fopen(path.c_str(), "w");
+    if (f)
+    {
+        fputs("{\n  \"font\": \"JetBrains Mono:size=11\",\n  \"opacity\": 255\n}\n", f);
+        fclose(f);
+    }
+}
 
 static std::string narrowU8(const std::wstring_view w)
 {
@@ -245,9 +289,58 @@ static void newTab(const char* cmd)
     active = pos;
 }
 
+// ---- dropdown menu --------------------------------------------------------
+static const char* menuItems[] = {
+    "New Tab            Ctrl+Shift+T",
+    "Settings",
+    "About wtl",
+};
+static const int MENU_N = static_cast<int>(std::size(menuItems));
+static bool menuOpen = false;
+static int menuSel = 0;
+static int menuX = 0, menuY = TABBAR_H; // anchor, set when opening
+static bool aboutOpen = false;
+static int chevronX = 0;
+
+static int menuWidthPx()
+{
+    int w = 0;
+    for (int i = 0; i < MENU_N; ++i)
+    {
+        XGlyphInfo gi;
+        const auto len = static_cast<int>(strlen(menuItems[i]));
+        XftTextExtentsUtf8(dpy, font, reinterpret_cast<const FcChar8*>(menuItems[i]), len, &gi);
+        w = std::max(w, static_cast<int>(gi.xOff));
+    }
+    return w + 2 * TAB_PAD;
+}
+static const int MENU_ITEM_H = 28;
+
+static void doMenuAction(int idx)
+{
+    menuOpen = false;
+    if (idx == 0) { newTab("bash"); }
+    else if (idx == 1)
+    {
+        const auto path = settingsPath();
+        const char* editor = getenv("EDITOR");
+        if (editor && *editor)
+        {
+            if (fork() == 0) { execl("/bin/sh", "sh", "-c", editor, path.c_str(), nullptr); _exit(127); }
+        }
+        else
+        {
+            if (fork() == 0) { execlp("xdg-open", "xdg-open", path.c_str(), nullptr); _exit(127); }
+        }
+    }
+    else if (idx == 2) { aboutOpen = true; }
+}
+
 // ---- rendering ----------------------------------------------------------
 static volatile sig_atomic_t dumpRequested = 0;
+static volatile sig_atomic_t menuToggle = 0;
 static void onUsr1(int) { dumpRequested = 1; }
+static void onUsr2(int) { menuToggle = 1; }
 
 static void dumpBuffer()
 {
@@ -318,13 +411,85 @@ static void renderTabBar()
     }
 
     // "+" new tab button
-    XftDrawStringUtf8(xdraw, &tabInactiveFg, font, x + TAB_PAD, (TABBAR_H + font->ascent - font->descent) / 2,
+    const int plusX = x;
+    XftDrawStringUtf8(xdraw, &tabInactiveFg, font, plusX + TAB_PAD, (TABBAR_H + font->ascent - font->descent) / 2,
                       reinterpret_cast<const FcChar8*>("+"), 1);
+
+    // chevron dropdown button at the far right of the tab bar
+    const int chevW = 34;
+    chevronX = winW - chevW;
+    if (menuOpen)
+    {
+        XSetForeground(dpy, gc, tabActiveBg.pixel);
+        XFillRectangle(dpy, pixmap, gc, chevronX, 0, chevW, TABBAR_H);
+    }
+    // draw "⌄" (as two lines to avoid font coverage issues)
+    XSetForeground(dpy, gc, tabInactiveFg.pixel);
+    const int cxc = chevronX + chevW / 2;
+    const int cyc = TABBAR_H / 2 + 1;
+    XftDrawStringUtf8(xdraw, &tabInactiveFg, font, cxc - 6, cyc + 5,
+                      reinterpret_cast<const FcChar8*>("v"), 1);
+}
+
+static void renderMenu()
+{
+    const int mw = menuWidthPx();
+    const int mh = MENU_N * MENU_ITEM_H + 8;
+    int mx = std::min(menuX, winW - mw - 4);
+    if (mx < 4) mx = 4;
+    const int my = menuY;
+
+    // shadow
+    XSetForeground(dpy, gc, mkColor(0x000000).pixel);
+    XFillRectangle(dpy, pixmap, gc, mx + 3, my + 3, mw, mh);
+    // body
+    XSetForeground(dpy, gc, mkColor(0x1F1F1F).pixel);
+    XFillRectangle(dpy, pixmap, gc, mx, my, mw, mh);
+    XSetForeground(dpy, gc, mkColor(0x3D3D3D).pixel);
+    XDrawRectangle(dpy, pixmap, gc, mx, my, mw, mh);
+
+    for (int i = 0; i < MENU_N; ++i)
+    {
+        const int iy = my + 4 + i * MENU_ITEM_H;
+        if (i == menuSel)
+        {
+            XSetForeground(dpy, gc, mkColor(0x2D3A4A).pixel);
+            XFillRectangle(dpy, pixmap, gc, mx + 2, iy, mw - 4, MENU_ITEM_H);
+        }
+        XftDrawStringUtf8(xdraw, &tabActiveFg, font, mx + TAB_PAD, iy + (MENU_ITEM_H + font->ascent - font->descent) / 2,
+                          reinterpret_cast<const FcChar8*>(menuItems[i]), static_cast<int>(strlen(menuItems[i])));
+    }
+}
+
+static void renderAbout()
+{
+    const char* lines[] = {
+        "wtl — Windows Terminal engine on Linux",
+        "The terminal control core from Microsoft Terminal (MIT),",
+        "running unmodified on Arch Linux with X11 + Xft.",
+        "",
+        "Press any key or click to close.",
+    };
+    const int bw = 560, bh = 150;
+    const int bx = (winW - bw) / 2, by = (winH - bh) / 2;
+    XSetForeground(dpy, gc, mkColor(0x000000).pixel);
+    XFillRectangle(dpy, pixmap, gc, bx + 4, by + 4, bw, bh);
+    XSetForeground(dpy, gc, mkColor(0x20242A).pixel);
+    XFillRectangle(dpy, pixmap, gc, bx, by, bw, bh);
+    XSetForeground(dpy, gc, mkColor(0x4D5A6B).pixel);
+    XDrawRectangle(dpy, pixmap, gc, bx, by, bw, bh);
+    for (int i = 0; i < 5; ++i)
+    {
+        XftDrawStringUtf8(xdraw, i == 0 ? &tabActiveFg : &tabInactiveFg, font,
+                          bx + TAB_PAD, by + 34 + i * 24,
+                          reinterpret_cast<const FcChar8*>(lines[i]), static_cast<int>(strlen(lines[i])));
+    }
 }
 
 static void render()
 {
     if (dumpRequested) { dumpRequested = 0; dumpBuffer(); }
+    if (menuToggle) { menuToggle = 0; menuOpen = !menuOpen; menuSel = 0; menuX = chevronX - 200; }
     auto t = cur();
     auto lock = t->term->LockForReading();
     auto& screen = t->term->GetTextBuffer();
@@ -383,6 +548,8 @@ static void render()
     }
 
     renderTabBar();
+    if (menuOpen) renderMenu();
+    if (aboutOpen) renderAbout();
 }
 
 // ---- input ---------------------------------------------------------------
@@ -395,6 +562,14 @@ static bool handleTabKeys(XKeyEvent& ke)
     KeySym ksUp = ks;
     if (ks >= XK_a && ks <= XK_z) ksUp = ks - XK_a + XK_A;
 
+    if (ctrl && shift && (ks == XK_space || ksUp == XK_space)) { menuOpen = !menuOpen; menuSel = 0; menuX = chevronX - 200; return true; }
+    if (menuOpen)
+    {
+        if (ks == XK_Up) { menuSel = (menuSel + MENU_N - 1) % MENU_N; return true; }
+        if (ks == XK_Down) { menuSel = (menuSel + 1) % MENU_N; return true; }
+        if (ks == XK_Return) { doMenuAction(menuSel); return true; }
+        if (ks == XK_Escape) { menuOpen = false; return true; }
+    }
     if (ctrl && shift && ksUp == XK_T) { newTab("bash"); return true; }
     if (ctrl && shift && ksUp == XK_W) { closeTab(active); if (tabs.empty()) quit = True; return true; }
     if (ctrl && shift && ks == XK_Left) { active = (active + tabs.size() - 1) % tabs.size(); return true; }
@@ -409,8 +584,30 @@ static bool handleTabKeys(XKeyEvent& ke)
     return false;
 }
 
+static void handleMouseInMenu(XButtonEvent& be)
+{
+    const int mw = menuWidthPx();
+    int mx = std::min(menuX, winW - mw - 4);
+    if (mx < 4) mx = 4;
+    const int my = menuY;
+    const int mh = MENU_N * MENU_ITEM_H + 8;
+    if (be.x >= mx && be.x < mx + mw && be.y >= my && be.y < my + mh)
+    {
+        const int idx = (be.y - my - 4) / MENU_ITEM_H;
+        if (idx >= 0 && idx < MENU_N) { doMenuAction(idx); return; }
+    }
+    menuOpen = false; // click outside closes
+}
+
 static void handleMouseButton(XButtonEvent& be)
 {
+    if (aboutOpen) { aboutOpen = false; return; }
+    if (menuOpen) { handleMouseInMenu(be); return; }
+    // chevron toggles the menu
+    if (be.y < TABBAR_H && be.x >= chevronX)
+    {
+        menuOpen = true; menuSel = 0; menuX = chevronX - menuWidthPx() + 20; return;
+    }
     if (be.y >= TABBAR_H) return;
     // determine which tab was clicked
     int x = 4;
@@ -447,10 +644,11 @@ int main(int argc, char** argv)
     vis = DefaultVisual(dpy, scr);
     cmap = DefaultColormap(dpy, scr);
 
-    font = XftFontOpenName(dpy, scr, FONT_SPEC);
-    if (!font) { fprintf(stderr, "cannot open font '%s'\n", FONT_SPEC); return 1; }
+    ensureSettingsFile();
+    font = XftFontOpenName(dpy, scr, gFontSpec.c_str());
+    if (!font) { fprintf(stderr, "cannot open font '%s'\n", gFontSpec.c_str()); return 1; }
     {
-        std::string bold = FONT_SPEC;
+        std::string bold = gFontSpec;
         auto pos = bold.find(":size");
         bold.insert(pos + 1, "bold:");
         boldFont = XftFontOpenName(dpy, scr, bold.c_str());
@@ -491,6 +689,7 @@ int main(int argc, char** argv)
     barBg = mkColor(0x101418);
 
     signal(SIGUSR1, onUsr1);
+    signal(SIGUSR2, onUsr2);
     signal(SIGWINCH, SIG_IGN);
 
     newTab(cmd);
@@ -541,6 +740,7 @@ int main(int argc, char** argv)
             case KeyPress:
             {
                 if (getenv("WTL_DEBUG")) { KeySym dk = XLookupKeysym(&ev.xkey, 0); fprintf(stderr, "[evt] key %lx state %x\n", dk, ev.xkey.state); }
+                if (aboutOpen) { aboutOpen = false; break; }
                 if (handleTabKeys(ev.xkey)) break;
                 XKeyEvent keCopy = ev.xkey;
                 // strip modifiers that are tab-shortcut-only so text still works
