@@ -19,6 +19,7 @@
 
 #include <pty.h>
 #include <termios.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <poll.h>
 #include <csignal>
@@ -66,6 +67,7 @@ static Pixmap pixmap;
 static GC gc;
 static int cellW, cellH, fontAscent;
 static int cols = 80, rows = 24;
+static int winW = 80 * 8, winH = 24 * 20; // actual window pixel size
 static Atom wmDelete;
 static Bool cursorVisible = True;
 
@@ -181,7 +183,7 @@ static void render()
     const auto cur = term->GetViewportRelativeCursorPosition();
 
     XSetForeground(dpy, gc, cBg.pixel);
-    XFillRectangle(dpy, pixmap, gc, 0, 0, cols * cellW, rows * cellH);
+    XFillRectangle(dpy, pixmap, gc, 0, 0, winW, winH);
 
     for (auto y = viewport.Top(); y <= viewport.BottomInclusive(); ++y)
     {
@@ -298,6 +300,7 @@ int main(int argc, char** argv)
     // ---- pty ----
     struct winsize ws = {};
     ws.ws_col = cols; ws.ws_row = rows;
+    signal(SIGWINCH, SIG_IGN);
     const pid_t pid = forkpty(&master, nullptr, nullptr, &ws);
     if (pid < 0) { perror("forkpty"); return 1; }
     if (pid == 0)
@@ -322,6 +325,27 @@ int main(int argc, char** argv)
             case ClientMessage:
                 if ((Atom)ev.xclient.data.l[0] == wmDelete) quit = True;
                 break;
+            case ConfigureNotify:
+            {
+                winW = ev.xconfigure.width > 1 ? ev.xconfigure.width : winW;
+                winH = ev.xconfigure.height > 1 ? ev.xconfigure.height : winH;
+                const int newCols = winW / cellW;
+                const int newRows = winH / cellH;
+                XFreePixmap(dpy, pixmap);
+                pixmap = XCreatePixmap(dpy, win, winW, winH, DefaultDepth(dpy, scr));
+                XftDrawChange(xdraw, pixmap);
+                if (newCols >= 10 && newRows >= 3 && (newCols != cols || newRows != rows))
+                {
+                    cols = newCols;
+                    rows = newRows;
+                    std::ignore = term.UserResize({ cols, rows });
+                    struct winsize wsz = {};
+                    wsz.ws_col = cols; wsz.ws_row = rows;
+                    wsz.ws_xpixel = winW; wsz.ws_ypixel = winH;
+                    std::ignore = ioctl(master, TIOCSWINSZ, &wsz);
+                }
+                break;
+            }
             case KeyPress:
             {
                 KeySym ks = NoSymbol;
@@ -366,7 +390,7 @@ int main(int argc, char** argv)
         pumpPty(false);
 
         render();
-        XCopyArea(dpy, pixmap, win, gc, 0, 0, cols * cellW, rows * cellH, 0, 0);
+        XCopyArea(dpy, pixmap, win, gc, 0, 0, winW, winH, 0, 0);
         XFlush(dpy);
 
         static auto lastBlink = std::chrono::steady_clock::now();
