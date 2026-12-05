@@ -142,8 +142,38 @@ static void pumpPty(bool block)
 }
 
 // ---- rendering ----------------------------------------------------------
+static volatile sig_atomic_t dumpRequested = 0;
+static void onUsr1(int) { dumpRequested = 1; }
+
+// debug: dump the engine buffer to stderr
+static void dumpBuffer()
+{
+    auto term = gTerm;
+    auto lock = term->LockForReading();
+    auto& screen = term->GetTextBuffer();
+    const auto viewport = term->GetViewport();
+    fprintf(stderr, "---- buffer dump ----\n");
+    for (auto y = viewport.Top(); y <= viewport.BottomInclusive(); ++y)
+    {
+        std::wstring line;
+        auto it = screen.GetTextDataAt({ viewport.Left(), y }, viewport);
+        for (auto x = viewport.Left(); x <= viewport.RightInclusive(); ++x, ++it)
+        {
+            if (!it) break;
+            const auto sv = *it;
+            line += sv.empty() ? L' ' : sv[0];
+        }
+        const auto t = line.find_last_not_of(L' ');
+        if (t == std::wstring::npos) line.clear(); else line.resize(t + 1);
+        const auto s = narrowU8(line);
+        fprintf(stderr, "| %s\n", s.c_str());
+    }
+    fflush(stderr);
+}
+
 static void render()
 {
+    if (dumpRequested) { dumpRequested = 0; dumpBuffer(); }
     auto term = gTerm;
     auto lock = term->LockForReading();
     auto& screen = term->GetTextBuffer();
@@ -277,6 +307,8 @@ int main(int argc, char** argv)
         execlp(cmd, cmd, (char*)nullptr);
         _exit(127);
     }
+
+    signal(SIGUSR1, onUsr1);
 
     // ---- event loop ----
     while (!quit)
